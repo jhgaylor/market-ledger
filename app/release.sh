@@ -19,6 +19,19 @@
 #
 # VirusTotal: with a (free) API key in ~/.config/marketledger/virustotal.key, --publish uploads each
 # build to VirusTotal and the site links its report beside the download.
+#
+# winget: after publishing, writes the next version's winget-pkgs manifests to dist/winget/ (from the
+# newest set in winget/manifests/) and, if wingetcreate is installed (Windows), prepares the same
+# update with it. Neither submits anything: the PR to microsoft/winget-pkgs is Jake's to open (see
+# the steps in app/winget/README.md).
+#
+# Release signing: --publish signs each build with the Ed25519 key in
+# ~/.config/marketledger/release-signing.key ($RELEASE_KEY picks another) and sends the signature
+# in the X-Release-Signature header. Installed apps (after 0.4.3) refuse updates whose signature doesn't
+# check out against the public key embedded in update.go (releasePublicKey), so the server alone
+# can't push a build. Make the key once (keeps an existing one) and back it up somewhere safe:
+#   (cd app && go run ./cmd/release-key new)     # prints the public key for update.go
+# Losing it means shipping a new public key, which installed apps only get by reinstalling by hand.
 set -euo pipefail
 
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -30,6 +43,23 @@ PUBLISH=false
 DIST="$HERE/dist"
 rm -rf "$DIST" && mkdir -p "$DIST"
 say() { printf '==> %s\n' "$*"; }
+
+# --- release key: check it before spending time on a build ----------------------------------------
+RELEASE_KEY=${RELEASE_KEY:-$HOME/.config/marketledger/release-signing.key}
+if $PUBLISH; then
+  [ -f "$RELEASE_KEY" ] || { echo "refusing to publish: no release signing key at $RELEASE_KEY (see the top of this script)" >&2; exit 1; }
+  KEY_PUB=$(go run ./cmd/release-key pub "$RELEASE_KEY")
+  APP_PUB=$(sed -n 's/^const releasePublicKey = "\(.*\)"$/\1/p' update.go)
+  [ -n "$KEY_PUB" ] && [ "$KEY_PUB" = "$APP_PUB" ] || {
+    echo "refusing to publish: $RELEASE_KEY's public key ($KEY_PUB) isn't the one in update.go ($APP_PUB)" >&2; exit 1; }
+fi
+
+# --- checks: the same as CI (build/test.Dockerfile), plus the Mac build CI can't vet -----------
+say "checks"
+[ -z "$(gofmt -l .)" ] || { gofmt -l .; echo "gofmt: files above need formatting" >&2; exit 1; }
+go vet ./...
+GOOS=windows go vet ./...
+go test -race -count=1 ./...
 
 # --- Windows ------------------------------------------------------------------------------------
 WIN_SIGN_ENV="$HOME/.config/marketledger/windows-signing.env"
@@ -134,21 +164,56 @@ if $PUBLISH; then
   TOKEN=$(security find-generic-password -s wow-market -a upload -w)
   VT_KEY_FILE="$HOME/.config/marketledger/virustotal.key"
   for f in "$MAC_ZIP" "$DIST/MarketLedger-Setup.exe"; do
+    NAME=$(basename "$f")
+    SUM=$(shasum -a 256 "$f" | cut -d' ' -f1)
+    SIG=$(go run ./cmd/release-key sign "$RELEASE_KEY" "$NAME" "$V" "$SUM")
+    [ -n "$SIG" ] || { echo "refusing to publish: couldn't sign $NAME" >&2; exit 1; }
     VT=""
     if [ -f "$VT_KEY_FILE" ]; then
       say "uploading $(basename "$f") to VirusTotal"
       if curl -fsS -H "x-apikey: $(cat "$VT_KEY_FILE")" -F "file=@$f" https://www.virustotal.com/api/v3/files >/dev/null; then
-        VT="https://www.virustotal.com/gui/file/$(shasum -a 256 "$f" | cut -d' ' -f1)"
+        VT="https://www.virustotal.com/gui/file/$SUM"
       else
         say "warning: VirusTotal upload failed; publishing without a report link"
       fi
     fi
-    say "publishing $(basename "$f")"
-    curl -fsS -X PUT -H "Authorization: Bearer $TOKEN" --data-binary @"$f" \
-      "$SERVER/api/admin/release/$(basename "$f")?version=$V${VT:+&vt=$(printf %s "$VT" | jq -sRr @uri)}"
-    echo
+    say "publishing $NAME (signed)"
+    RESP=$(curl -fsS -X PUT -H "Authorization: Bearer $TOKEN" -H "X-Release-Signature: $SIG" --data-binary @"$f" \
+      "$SERVER/api/admin/release/$NAME?version=$V${VT:+&vt=$(printf %s "$VT" | jq -sRr @uri)}")
+    echo "$RESP"
+    # The signature covers the sha256 we computed: the server must have stored the same bytes.
+    [ "$(printf %s "$RESP" | jq -r .sha256)" = "$SUM" ] && [ "$(printf %s "$RESP" | jq -r .signature)" = "$SIG" ] || {
+      echo "the server's copy of $NAME doesn't match what was signed; apps will refuse it" >&2; exit 1; }
+    # The server also keeps this version's copy for good at /downloads/app/<version>/<name> (winget's URL).
+    VURL="$SERVER/downloads/app/$V/$NAME"
+    [ "$(curl -fsSI "$VURL" | tr -d '\r' | sed -n 's/^[Ee][Tt][Aa][Gg]: "\(.*\)"$/\1/p')" = "$SUM" ] || {
+      echo "$VURL doesn't serve this build (is the server older than versioned downloads?)" >&2; exit 1; }
   done
 
   say "publishing source to github.com/jhgaylor/market-ledger"
   "$HERE/publish-source.sh"
+
+  # --- winget: prepare (never submit) the update for microsoft/winget-pkgs ----------------------
+  # Optional: a failure here doesn't fail the release.
+  WG_ID=JakeGaylor.MarketLedger
+  WG_URL="$SERVER/downloads/app/$V/MarketLedger-Setup.exe"
+  WG_SRC=$(ls -d winget/manifests/j/JakeGaylor/MarketLedger/*/ 2>/dev/null | sort -V | tail -1)
+  WG_OUT="$DIST/winget/manifests/j/JakeGaylor/MarketLedger/$V"
+  if [ -n "$WG_SRC" ]; then
+    WG_SHA=$(shasum -a 256 "$DIST/MarketLedger-Setup.exe" | cut -d' ' -f1 | tr 'a-f' 'A-F')
+    mkdir -p "$WG_OUT"
+    for f in "$WG_SRC"*.yaml; do
+      sed -e "s/^PackageVersion: .*/PackageVersion: $V/" -e "s/^\(  DisplayVersion: \).*/\1$V/" \
+        -e "s|^\(  InstallerUrl: \).*|\1$WG_URL|" \
+        -e "s/^\(  InstallerSha256: \).*/\1$WG_SHA/" "$f" > "$WG_OUT/$(basename "$f")"
+    done
+    say "winget manifests for $V in $WG_OUT (not submitted; copy them into winget/manifests/ and open the winget-pkgs PR)"
+  fi
+  if command -v wingetcreate >/dev/null 2>&1; then
+    say "wingetcreate: preparing the $WG_ID $V update (not submitting)"
+    wingetcreate update "$WG_ID" --version "$V" --urls "$WG_URL" --out "$DIST/winget-wingetcreate" \
+      || say "warning: wingetcreate update failed (is $WG_ID in winget-pkgs yet?); use the manifests above"
+  else
+    say "wingetcreate not installed: skipped (the manifests above are enough to open the PR)"
+  fi
 fi

@@ -47,20 +47,32 @@ type Config struct {
 	Secret    string            `json:"secret"`
 	Roots     []string          `json:"wow_roots,omitempty"` // folders the user picked
 	FeedETag  string            `json:"feed_etag,omitempty"`
-	Uploaded  map[string]string `json:"uploaded"` // file path -> sha256 last uploaded
+	FeedSHA   string            `json:"feed_sha256,omitempty"` // sha256 of the feed last written (see feedOnDiskOK)
+	Uploaded  map[string]string `json:"uploaded"`              // file path -> sha256 last uploaded
 	NoLogin   bool              `json:"no_start_at_login,omitempty"`
+	// What happened to the last upload of each kind (outcome.go), for the menu.
+	LastUploads map[string]UploadOutcome `json:"last_uploads,omitempty"`
 }
 
 type App struct {
-	mu       sync.Mutex
-	cfg      Config
+	// cfgMu guards cfg. The menu goroutine and the background loop both read and change it.
+	// Hold it only briefly: never across network calls, UI calls or a.mu. saveMu orders saves
+	// so a later snapshot is never overwritten by an earlier one; it's taken before cfgMu.
+	cfgMu  sync.Mutex
+	saveMu sync.Mutex
+	cfg    Config
+
+	mu       sync.Mutex // guards status, items and lastRoot
 	dir      string
 	logger   *log.Logger
 	status   map[string]string
 	items    map[string]*systray.MenuItem
 	syncNow  chan struct{}
+	checkNow chan struct{} // ask appUpdateLoop to check for a newer app now
 	lastRoot []string
 	update   *systray.MenuItem
+
+	retry retryState // failed registrations and uploads, and when to try them again
 }
 
 const lockAddr = "127.0.0.1:47613"
@@ -125,11 +137,12 @@ func main() {
 
 	logFile, _ := os.OpenFile(filepath.Join(dir, "marketledger.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 	a := &App{
-		dir:     dir,
-		logger:  log.New(logFile, "", log.LstdFlags),
-		status:  map[string]string{},
-		items:   map[string]*systray.MenuItem{},
-		syncNow: make(chan struct{}, 1),
+		dir:      dir,
+		logger:   log.New(logFile, "", log.LstdFlags),
+		status:   map[string]string{},
+		items:    map[string]*systray.MenuItem{},
+		syncNow:  make(chan struct{}, 1),
+		checkNow: make(chan struct{}, 1),
 	}
 	a.loadConfig()
 	a.log("Market Ledger %s starting", version)
@@ -140,9 +153,19 @@ func main() {
 func (a *App) log(format string, args ...any) { a.logger.Printf(format, args...) }
 
 func (a *App) loadConfig() {
-	b, err := os.ReadFile(filepath.Join(a.dir, "config.json"))
+	a.cfgMu.Lock()
+	defer a.cfgMu.Unlock()
+	path := filepath.Join(a.dir, "config.json")
+	b, err := os.ReadFile(path)
 	if err == nil {
-		_ = json.Unmarshal(b, &a.cfg)
+		if err := json.Unmarshal(b, &a.cfg); err != nil {
+			// Keep the unreadable file for a look later rather than quietly starting over.
+			a.log("config.json is unreadable (%v); moving it to config.json.bad and starting fresh", err)
+			if rerr := os.Rename(path, path+".bad"); rerr != nil {
+				a.log("moving config.json aside: %v", rerr)
+			}
+			a.cfg = Config{}
+		}
 	}
 	if a.cfg.Server == "" || a.cfg.Server == oldDefaultServer {
 		a.cfg.Server = defaultServer
@@ -155,9 +178,101 @@ func (a *App) loadConfig() {
 	}
 }
 
+// saveConfig writes the settings to disk. It snapshots cfg under cfgMu, so callers must not
+// hold cfgMu.
 func (a *App) saveConfig() error {
-	b, _ := json.MarshalIndent(a.cfg, "", "  ")
+	a.saveMu.Lock()
+	defer a.saveMu.Unlock()
+	a.cfgMu.Lock()
+	b, err := json.MarshalIndent(a.cfg, "", "  ")
+	a.cfgMu.Unlock()
+	if err != nil {
+		return err
+	}
 	return writeAtomic(filepath.Join(a.dir, "config.json"), b)
+}
+
+// --- settings accessors (all take cfgMu) ---------------------------------------------------------
+
+func (a *App) server() string {
+	a.cfgMu.Lock()
+	defer a.cfgMu.Unlock()
+	return a.cfg.Server
+}
+
+func (a *App) installID() string {
+	a.cfgMu.Lock()
+	defer a.cfgMu.Unlock()
+	return a.cfg.InstallID
+}
+
+func (a *App) credentials() (id, secret string) {
+	a.cfgMu.Lock()
+	defer a.cfgMu.Unlock()
+	return a.cfg.InstallID, a.cfg.Secret
+}
+
+func (a *App) savedRoots() []string {
+	a.cfgMu.Lock()
+	defer a.cfgMu.Unlock()
+	return append([]string(nil), a.cfg.Roots...)
+}
+
+func (a *App) noLogin() bool {
+	a.cfgMu.Lock()
+	defer a.cfgMu.Unlock()
+	return a.cfg.NoLogin
+}
+
+func (a *App) feedETag() string {
+	a.cfgMu.Lock()
+	defer a.cfgMu.Unlock()
+	return a.cfg.FeedETag
+}
+
+func (a *App) feedSHA() string {
+	a.cfgMu.Lock()
+	defer a.cfgMu.Unlock()
+	return a.cfg.FeedSHA
+}
+
+func (a *App) uploadedHash(path string) string {
+	a.cfgMu.Lock()
+	defer a.cfgMu.Unlock()
+	return a.cfg.Uploaded[path]
+}
+
+// changeConfig applies fn to the settings under cfgMu and saves them.
+func (a *App) changeConfig(fn func(c *Config)) error {
+	a.cfgMu.Lock()
+	fn(&a.cfg)
+	a.cfgMu.Unlock()
+	return a.saveConfig()
+}
+
+// toggleNoLogin flips "start at login" off/on, saves, and returns the new NoLogin value.
+func (a *App) toggleNoLogin() bool {
+	var v bool
+	_ = a.changeConfig(func(c *Config) {
+		c.NoLogin = !c.NoLogin
+		v = c.NoLogin
+	})
+	return v
+}
+
+// addRoot remembers a WoW folder the user picked; it reports false if it was already saved.
+func (a *App) addRoot(dir string) bool {
+	added := false
+	_ = a.changeConfig(func(c *Config) {
+		for _, r := range c.Roots {
+			if filepath.Clean(r) == filepath.Clean(dir) {
+				return
+			}
+		}
+		c.Roots = append(c.Roots, dir)
+		added = true
+	})
+	return added
 }
 
 func (a *App) roots() []string {
@@ -169,7 +284,7 @@ func (a *App) roots() []string {
 			}
 		}
 	} else {
-		r = discoverRoots(a.cfg.Roots)
+		r = discoverRoots(a.savedRoots())
 	}
 	a.mu.Lock()
 	a.lastRoot = r
@@ -199,14 +314,15 @@ func (a *App) onReady() {
 	siteItem := systray.AddMenuItem("Open the Market Ledger website", "")
 	mineItem := systray.AddMenuItem("See my uploads", "Check that your scans reached the website")
 	folderItem := systray.AddMenuItem("Choose WoW folder…", "If it didn't find World of Warcraft by itself")
-	loginItem := systray.AddMenuItemCheckbox("Start at login", "", !a.cfg.NoLogin)
+	loginItem := systray.AddMenuItemCheckbox("Start at login", "", !a.noLogin())
 	logItem := systray.AddMenuItem("Show log", "")
+	a.addPreviewItem() // "Show what's sent…" (preview.go)
 	systray.AddSeparator()
 	about := systray.AddMenuItem("Market Ledger "+version, "")
 	about.Disable()
 	quitItem := systray.AddMenuItem("Quit", "")
 
-	if err := setStartAtLogin(!a.cfg.NoLogin); err != nil {
+	if err := setStartAtLogin(!a.noLogin()); err != nil {
 		a.log("start at login: %v", err)
 	}
 
@@ -218,20 +334,19 @@ func (a *App) onReady() {
 			case <-syncItem.ClickedCh:
 				a.kick()
 			case <-siteItem.ClickedCh:
-				openURL(a.cfg.Server)
+				openURL(a.server())
 			case <-mineItem.ClickedCh:
-				openURL(a.cfg.Server + "/#/activity?source=install:" + a.cfg.InstallID)
+				openURL(a.server() + "/#/activity?source=install:" + a.installID())
 			case <-folderItem.ClickedCh:
 				a.chooseFolder()
 			case <-loginItem.ClickedCh:
-				a.cfg.NoLogin = !a.cfg.NoLogin
-				if a.cfg.NoLogin {
+				noLogin := a.toggleNoLogin()
+				if noLogin {
 					loginItem.Uncheck()
 				} else {
 					loginItem.Check()
 				}
-				_ = a.saveConfig()
-				if err := setStartAtLogin(!a.cfg.NoLogin); err != nil {
+				if err := setStartAtLogin(!noLogin); err != nil {
 					a.log("start at login: %v", err)
 				}
 			case <-logItem.ClickedCh:
@@ -243,6 +358,7 @@ func (a *App) onReady() {
 		}
 	}()
 	go a.loop()
+	go a.appUpdateLoop()
 }
 
 func (a *App) setStatus(key, text string) {
@@ -255,9 +371,16 @@ func (a *App) setStatus(key, text string) {
 	}
 }
 
+// kick is "Sync now": sync straight away, retrying anything that failed (unless the server asked
+// us to wait), and check for a newer app.
 func (a *App) kick() {
+	a.retry.retryNow()
 	select {
 	case a.syncNow <- struct{}{}:
+	default:
+	}
+	select {
+	case a.checkNow <- struct{}{}:
 	default:
 	}
 }
@@ -280,8 +403,7 @@ func (a *App) chooseFolder() {
 			zenity.Title("Market Ledger"))
 		return
 	}
-	a.cfg.Roots = append(a.cfg.Roots, dir)
-	_ = a.saveConfig()
+	a.addRoot(dir) // already saved: still worth a sync, the user is expecting one
 	a.kick()
 }
 
@@ -302,7 +424,6 @@ func (a *App) loop() {
 			} else {
 				if time.Since(lastAddon) > 6*time.Hour {
 					a.ensureAddon()
-					a.checkAppUpdate()
 					lastAddon = time.Now()
 				}
 				a.uploadChanged()
@@ -317,6 +438,26 @@ func (a *App) loop() {
 		case <-a.syncNow:
 			lastFeed, lastAddon = time.Time{}, time.Time{}
 		}
+	}
+}
+
+// How often the app looks for a newer version of itself. This runs whether or not WoW is found or
+// the server took our registration: a newer app may be what fixes either.
+const (
+	appUpdateFirstCheck = 15 * time.Second
+	appUpdateEvery      = 6 * time.Hour
+)
+
+func (a *App) appUpdateLoop() {
+	t := time.NewTimer(appUpdateFirstCheck)
+	defer t.Stop()
+	for {
+		select {
+		case <-t.C:
+		case <-a.checkNow:
+		}
+		a.checkAppUpdate()
+		t.Reset(appUpdateEvery) // (Go 1.23+ timers: Reset drops a tick we didn't receive)
 	}
 }
 
@@ -335,31 +476,24 @@ func openURL(u string) {
 
 // Show "Update available" when the server has a newer build of this app for this platform.
 func (a *App) checkAppUpdate() {
-	name := "MarketLedger-mac.zip"
-	if runtime.GOOS == "windows" {
-		name = "MarketLedger-Setup.exe"
-	}
-	resp, err := client.Get(a.cfg.Server + "/downloads/app/releases.json")
-	if err != nil {
-		return
-	}
-	defer resp.Body.Close()
-	var rels []struct{ Name, Version string }
-	if json.NewDecoder(resp.Body).Decode(&rels) != nil {
-		return
-	}
-	for _, r := range rels {
-		if r.Name == name && version != "dev" && newer(r.Version, version) {
-			a.update.SetTitle("Update to " + r.Version + " now")
-			a.update.Enable()
-			if os.Getenv("MARKETLEDGER_TEST_UPDATE") == "1" { // development: exercise the updater
-				go a.updateNow()
-			}
-			return
+	r, err := a.availableUpdate()
+	switch {
+	case updateRefused(err):
+		// A newer build that isn't properly signed: never offer it (availableUpdate logged why).
+		a.update.SetTitle("Up to date (" + version + ")")
+		a.update.Disable()
+	case err != nil:
+		return // can't tell (offline, server trouble): leave the menu as it was
+	case r != nil:
+		a.update.SetTitle("Update to " + r.Version + " now")
+		a.update.Enable()
+		if os.Getenv("MARKETLEDGER_TEST_UPDATE") == "1" { // development: exercise the updater
+			go a.updateNow()
 		}
+	default:
+		a.update.SetTitle("Up to date (" + version + ")")
+		a.update.Disable()
 	}
-	a.update.SetTitle("Up to date (" + version + ")")
-	a.update.Disable()
 }
 
 // newer reports whether dotted version x is greater than y ("0.10.0" > "0.9.2").

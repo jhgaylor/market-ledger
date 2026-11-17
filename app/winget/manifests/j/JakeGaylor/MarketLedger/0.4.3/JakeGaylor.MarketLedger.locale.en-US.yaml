@@ -1,0 +1,30 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.10.0.schema.json
+
+PackageIdentifier: JakeGaylor.MarketLedger
+PackageVersion: 0.4.3
+PackageLocale: en-US
+Publisher: Jake Gaylor
+PublisherUrl: https://goblin.trading
+PublisherSupportUrl: https://github.com/jhgaylor/market-ledger/issues
+PrivacyUrl: https://goblin.trading/#/safety
+Author: Jake Gaylor
+PackageName: Market Ledger
+PackageUrl: https://goblin.trading
+License: MIT
+LicenseUrl: https://github.com/jhgaylor/market-ledger/blob/main/LICENSE
+Copyright: Copyright (c) 2026 Jake Gaylor
+ShortDescription: Shares World of Warcraft Forever auction scans with your guild and brings back everyone's prices.
+Description: |-
+  Market Ledger is a system tray companion for the Market Ledger addon for World of Warcraft Forever.
+  It finds your WoW Forever folder, installs and updates the addon, uploads the price data from your
+  Auctionator scans (only the price database, vendor price cache and scan times) and writes your
+  guild's merged prices back into the addon every few minutes.
+Moniker: market-ledger
+Tags:
+- auction-house
+- auctionator
+- warcraft
+- world-of-warcraft
+- wow
+ManifestType: defaultLocale
+ManifestVersion: 1.10.0

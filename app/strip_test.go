@@ -33,3 +33,19 @@ func TestRealAuctionator(t *testing.T) {
 	}
 	t.Logf("%d -> %d bytes", len(data), len(out))
 }
+
+// The same fixture is checked by test/strip.test.mjs against lib/strip.mjs: the app and the server
+// must strip Auctionator.lua identically (the Safety page promises what leaves the player's machine).
+func TestKeepTopLevelSharedFixture(t *testing.T) {
+	in, err := os.ReadFile("testdata/auctionator-strip.lua")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := os.ReadFile("testdata/auctionator-strip.want.lua")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := keepTopLevel(in, auctionatorKeep); !bytes.Equal(got, want) {
+		t.Fatalf("got %q\nwant %q", got, want)
+	}
+}

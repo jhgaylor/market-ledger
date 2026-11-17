@@ -7,4 +7,21 @@
 ## SavedVariables: MARKETLEDGER_DB
 
 Data\Feed.lua
-MarketLedger.lua
+Core.lua
+Prices.lua
+PriceCheck.lua
+Record.lua
+Vendor.lua
+Advice.lua
+Tooltip.lua
+Craft.lua
+BuyList.lua
+Watch.lua
+TabMoney.lua
+TabItem.lua
+TabCamp.lua
+TabHelp.lua
+TabSettings.lua
+Window.lua
+Events.lua
+Slash.lua

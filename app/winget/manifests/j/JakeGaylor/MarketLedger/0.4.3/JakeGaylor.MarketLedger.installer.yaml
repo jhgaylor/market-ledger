@@ -1,0 +1,22 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.10.0.schema.json
+
+PackageIdentifier: JakeGaylor.MarketLedger
+PackageVersion: 0.4.3
+InstallerType: nullsoft
+Scope: user
+InstallModes:
+- interactive
+- silent
+UpgradeBehavior: install
+ProductCode: MarketLedger
+AppsAndFeaturesEntries:
+- DisplayName: Market Ledger - World of Warcraft Addon
+  Publisher: Jake Gaylor
+  DisplayVersion: 0.4.3
+  ProductCode: MarketLedger
+Installers:
+- Architecture: x64
+  InstallerUrl: https://goblin.trading/downloads/app/0.4.3/MarketLedger-Setup.exe
+  InstallerSha256: 999AB7DBEFE1DCE32D32060B3A395AD0ABE5B5755267EA4C52570711B3AAB287
+ManifestType: installer
+ManifestVersion: 1.10.0

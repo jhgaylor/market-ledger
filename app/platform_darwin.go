@@ -64,8 +64,41 @@ func xmlEscape(s string) string {
 	return strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;").Replace(s)
 }
 
+// codeRequirement is what a new bundle's code signature must satisfy before it replaces this one:
+// our bundle id, signed with a Developer ID certificate issued to our team (HNDPMQPF22). It's the
+// designated requirement codesign gives release builds.
+const codeRequirement = `identifier "fyi.inevitable.marketledger" and anchor apple generic and ` +
+	`certificate 1[field.1.2.840.113635.100.6.2.6] /* exists */ and ` +
+	`certificate leaf[field.1.2.840.113635.100.6.1.13] /* exists */ and ` +
+	`certificate leaf[subject.OU] = "HNDPMQPF22"`
+
+// verifyBundle checks a bundle's code signature (every nested file, strictly) against
+// codeRequirement.
+func verifyBundle(app string) error {
+	out, err := exec.Command("codesign", "--verify", "--deep", "--strict", "-R="+codeRequirement, app).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("the new app's code signature didn't check out: %v %s", err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+// relaunchScript waits for this copy to quit, opens the new bundle ($1), and waits for it to start:
+// the new copy removes the scratch folder ($2) as it starts (cleanupBundleLeftovers). If that
+// hasn't happened within two minutes, the new version is put aside and the previous one, kept in
+// the scratch folder until now, is put back and opened.
+const relaunchScript = `sleep 2
+/usr/bin/open "$1"
+i=0
+while [ -d "$2" ] && [ $i -lt 120 ]; do sleep 1; i=$((i+1)); done
+if [ -d "$2/previous.app" ]; then
+  rm -rf "$2/failed.app"
+  mv "$1" "$2/failed.app" && mv "$2/previous.app" "$1" && /usr/bin/open "$1"
+fi`
+
 // installUpdate replaces the running .app bundle with the one in the downloaded zip, then reopens
-// it and quits. The zip is notarized; it isn't quarantined, since the app (not a browser) fetched it.
+// it and quits. The zip is notarized; it isn't quarantined, since the app (not a browser) fetched
+// it. The bundle's code signature is checked before anything is swapped, and the previous bundle
+// is kept until the new one has started.
 func installUpdate(zipPath string) error {
 	defer os.Remove(zipPath)
 	exe, err := os.Executable()
@@ -82,13 +115,21 @@ func installUpdate(zipPath string) error {
 	if err != nil {
 		return fmt.Errorf("can't write next to %s: %w", bundle, err)
 	}
-	defer os.RemoveAll(tmp)
+	swapped := false
+	defer func() {
+		if !swapped {
+			_ = os.RemoveAll(tmp)
+		}
+	}()
 	if out, err := exec.Command("ditto", "-x", "-k", zipPath, tmp).CombinedOutput(); err != nil {
 		return fmt.Errorf("unzipping: %v %s", err, out)
 	}
 	fresh := filepath.Join(tmp, "Market Ledger.app")
 	if _, err := os.Stat(fresh); err != nil {
 		return fmt.Errorf("the download had no Market Ledger.app")
+	}
+	if err := verifyBundle(fresh); err != nil {
+		return err
 	}
 	old := filepath.Join(tmp, "previous.app")
 	if err := os.Rename(bundle, old); err != nil {
@@ -98,16 +139,25 @@ func installUpdate(zipPath string) error {
 		_ = os.Rename(old, bundle)
 		return err
 	}
-	// Clean up now: quitting ends the process before deferred calls would run.
-	_ = os.RemoveAll(tmp)
-	_ = os.Remove(zipPath)
+	// From here tmp holds previous.app: the new copy removes it once it has started, or the
+	// relaunch script puts it back if the new copy doesn't start.
+	swapped = true
+	_ = os.Remove(zipPath) // quitting ends the process before deferred calls would run
 	// Reopen once we've quit (the new copy would otherwise find us still holding the lock).
-	_ = exec.Command("/bin/sh", "-c", "sleep 2; /usr/bin/open "+shellQuote(bundle)).Start()
+	if err := exec.Command("/bin/sh", "-c", relaunchScript, "sh", bundle, tmp).Start(); err != nil {
+		// Can't relaunch: put the old bundle back and carry on running it.
+		_ = os.Rename(bundle, filepath.Join(tmp, "failed.app"))
+		_ = os.Rename(old, bundle)
+		swapped = false
+		return fmt.Errorf("starting the new version: %w", err)
+	}
 	systray.Quit()
 	return nil
 }
 
-// cleanupBundleLeftovers removes scratch folders an interrupted update left beside the app.
+// cleanupBundleLeftovers removes the scratch folders updates leave beside the app: the previous
+// version, kept until this one started (removing it is also how the relaunch script knows this
+// copy started), or what an interrupted update left.
 func cleanupBundleLeftovers() {
 	exe, err := os.Executable()
 	if err != nil {
@@ -121,5 +171,3 @@ func cleanupBundleLeftovers() {
 		}
 	}
 }
-
-func shellQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }

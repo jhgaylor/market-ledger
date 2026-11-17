@@ -35,10 +35,12 @@ func setStartAtLogin(on bool) error {
 	return k.SetStringValue("MarketLedger", `"`+exe+`"`)
 }
 
-// installUpdate runs the downloaded installer silently. It asks this copy to quit (--quit),
-// installs over it, and starts the new version.
+// cleanupBundleLeftovers: nothing to do (the installer replaces the app in place).
 func cleanupBundleLeftovers() {}
 
+// installUpdate runs the downloaded installer silently. It asks this copy to quit (--quit),
+// installs over it, and starts the new version. The installer is unsigned (by decision); what
+// vouches for it is the release signature and checksum checked before it was downloaded.
 func installUpdate(setupPath string) error {
 	return exec.Command(setupPath, "/S").Start()
 }
