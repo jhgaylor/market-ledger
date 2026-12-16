@@ -1,0 +1,87 @@
+# CI for the public mirror: the app (Go) and the addon (Lua). No secrets. See CI.md for what each job
+# checks, how to run the same checks locally, and how to port this to Forgejo Actions in wow-market.
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+# A new push to the same branch cancels the run still going for the old one.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  app:
+    name: app (linux + windows)
+    # push already covers branches of this repo; the pull_request run is only for forks.
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: app
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: app/go.mod
+          cache-dependency-path: app/go.sum
+      # The same checks as app/release.sh's "checks" section and app/build/test.Dockerfile.
+      - name: gofmt
+        run: |
+          test -z "$(gofmt -l .)" || { gofmt -l .; echo "gofmt: files above need formatting" >&2; exit 1; }
+      - name: go vet (linux)
+        run: go vet ./...
+      - name: go vet (windows)
+        run: GOOS=windows go vet ./...
+      - name: go test -race
+        run: go test -race -count=1 ./...
+      # The Windows release build is cgo-free (release.sh builds it with CGO_ENABLED=0), so this is the
+      # real thing minus go-winres's version resource (*.syso), which only decorates the exe.
+      - name: build windows/amd64
+        run: GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath ./...
+
+  app-mac:
+    name: app (mac, cgo)
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: macos-latest
+    defaults:
+      run:
+        working-directory: app
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: app/go.mod
+          cache-dependency-path: app/go.sum
+      # The menu bar (fyne.io/systray) is cgo on macOS: with CGO_ENABLED=0 the package doesn't even
+      # compile, so the Mac side can only be vetted on a Mac. This is what release.sh does before it
+      # signs: vet, the tests (platform_darwin_test.go only runs here), and both halves of the
+      # universal binary.
+      - name: go vet (darwin)
+        run: go vet ./...
+      - name: go test -race
+        run: go test -race -count=1 ./...
+      - name: build darwin/arm64
+        run: CGO_ENABLED=1 GOARCH=arm64 go build -trimpath ./...
+      - name: build darwin/amd64
+        run: CGO_ENABLED=1 GOARCH=amd64 CC="clang -arch x86_64" go build -trimpath ./...
+
+  addon:
+    name: addon (luac 5.1 + luacheck)
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      # WoW's Lua is 5.1, so the syntax check must be luac 5.1 (5.4 accepts things 5.1 doesn't).
+      # Both come from Ubuntu's signed packages; no hand-pinned downloads.
+      - name: install lua5.1 and luacheck
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends lua5.1 lua-check
+          luac5.1 -v && luacheck --version
+      - name: TOC files parse, luacheck is clean
+        run: .github/scripts/addon-check.sh
