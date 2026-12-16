@@ -69,6 +69,7 @@ for f in "${lua[@]}"; do
 done
 [ $fail -eq 0 ] || exit 1
 
-echo "luacheck ${#lua[@]} files with $ROOT/.luacheckrc"
-cd "$ADDON"
-"$LUACHECK" --config "$ROOT/.luacheckrc" --codes "${lua[@]}"
+# From the repo root, with repo-relative paths, so the per-file entries in .luacheckrc match.
+echo "luacheck ${#lua[@]} files with .luacheckrc"
+cd "$ROOT"
+"$LUACHECK" --config .luacheckrc --codes "${lua[@]/#/addon/MarketLedger/}"

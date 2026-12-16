@@ -52,8 +52,11 @@ Not covered: signing, notarization, the `.app` bundle, the NSIS installer. Those
 3. **`luacheck` on the same files** with the repo root's `.luacheckrc`: `std = "lua51"`, and every
    global the addon reads declared (WoW's API and UI globals, Auctionator, `MARKETLEDGER_FEED`),
    with the few it writes (`MARKETLEDGER_DB`, the slash command) as writable. An undeclared global, a
-   typo, an unused or shadowed variable fails. The one default turned off is `max_line_length`: the
-   addon wraps lines by eye at 110 to 130 columns, and a long line isn't a bug.
+   typo, an unused or shadowed variable fails. Two defaults are turned off: `max_line_length` (the
+   addon wraps lines by eye at 110 to 130 columns) and `unused_args` (handlers take the signature WoW,
+   Auctionator or `table.sort` give them). A few named exceptions for current code are listed per
+   file at the bottom of `.luacheckrc`, each with its reason; drop a line when the code it names
+   changes.
 
 `lua5.1` and `lua-check` come from Ubuntu's signed packages (apt), so nothing is downloaded by hand.
 
